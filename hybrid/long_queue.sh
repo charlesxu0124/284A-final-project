@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 mkdir -p $L/logs
 note() { echo "$1 $(date +%H:%M)" >> $L/logs/done.log; }
 score() { n=$1; shift; [ -f $L/eval/$n/summary.json ] || { python evaluate.py --name $n --chunk 2 "$@" > $L/logs/eval_$n.log 2>&1; note "EVAL $n"; }; }
-python long_episodes.py --out $D > $L/logs/render.log 2>&1; note "RENDER"
+python long_episodes.py --out $D --render-workers 1 > $L/logs/render.log 2>&1; note "RENDER"
 [ -f $L/latents/.done ] || { (cd $WS_ROOT && python scripts/export_latents.py --vae-ckpt $R/vae/checkpoints/latest.pth --packed-dir $D/packed --out-dir $L/latents) > $L/logs/latents.log 2>&1 && touch $L/latents/.done; note "LATENTS"; }
 [ -d $L/gt ] || { python extract_gt.py --states $D/states --out $L/gt > $L/logs/gt.log 2>&1; note "GT"; }
 [ -d $L/prior/pgrd ] || { python rollout_particles.py --gt $L/gt --out $L > $L/logs/particles.log 2>&1; note "PARTICLES"; }

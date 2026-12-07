@@ -22,7 +22,7 @@ if __name__ == "__main__":
     p.add_argument("--episodes", type=int, default=16)
     p.add_argument("--frames", type=int, default=600)
     p.add_argument("--workers", type=int, default=16)
-    p.add_argument("--render-workers", type=int, default=4)
+    p.add_argument("--render-workers", type=int, default=1, help="writing one 600-frame episode peaks near 15 GB")
     p.add_argument("--no-render", action="store_true")
     a = p.parse_args()
     out = Path(a.out)
