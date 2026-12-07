@@ -1,0 +1,315 @@
+% CS 284A final project report, ACM SIGGRAPH (acmart) format.
+% Build: pdflatex report && bibtex report && pdflatex report && pdflatex report   (or upload this folder to Overleaf)
+\documentclass[acmtog,nonacm,screen]{acmart}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\settopmatter{printacmref=false}
+\citestyle{acmauthoryear}
+
+\begin{document}
+
+\title{Learning Cloth: A Physics-Guided 3D World Model for Robotic Cloth Folding}
+
+% TODO: replace with the team's names and affiliation.
+\author{CS 284A Final Project Team}
+\affiliation{%
+  \institution{TODO: institution}
+  \country{USA}}
+
+\begin{abstract}
+Particle-based cloth models, whether classical solvers or learned ones, predict where the cloth is but not what the
+scene looks like: the robot has to be supplied, and lighting and shadows are missing. We combine a physics-guided
+particle model with a learned 3D world model that predicts the whole scene as 3D Gaussians. A cheap cloth solver with a
+learned correction runs beside the world model on the same robot actions, and its cloth is painted into the world
+model's voxel grid as a hint. A small shadow head reads the predicted scene and draws the shadows of the cloth and the
+arms across the whole table, and a kinematic Gaussian model of the arms is posed from the same prediction. On simulated
+two-arm cloth folding we compare against a reimplementation of Physics-Guided Residual Dynamics (PGRD) and against
+learned particle dynamics on a 20-second open-loop rollout of a held-out fold. Our method renders the scene far more
+faithfully (24.6 dB PSNR against 17.7 and 17.3 dB, and half the LPIPS), because it is the only one of the three that
+produces the robot and the shadows. On the cloth's outline alone it is close to PGRD (IoU 0.85 against 0.87) and well
+ahead of learned particle dynamics (0.76), whose cloth falls apart.
+\end{abstract}
+
+\keywords{cloth simulation, physics-guided learning, world models, Gaussian splatting, shadows}
+
+\begin{teaserfigure}
+  \centering
+  \includegraphics[width=\textwidth]{teaser}
+  \caption{The last frame (19.5 s) of an open-loop rollout of a held-out fold. Every method sees the start of the
+  episode and then only the robot's commanded actions. From left to right: the simulator (ground truth); our method,
+  which predicts the cloth, the robot and the shadows; our reimplementation of PGRD; learned particle dynamics. The
+  two particle methods are given the true robot inside the workspace and draw no shadows.}
+  \label{fig:teaser}
+\end{teaserfigure}
+
+\maketitle
+
+\section{Introduction}
+
+Cloth is a standard hard case for simulation in graphics and in robot learning. Classical solvers such as mass-spring
+systems \cite{provot,baraffwitkin} and position-based dynamics \cite{pbd,xpbd} are fast and physically structured, but
+they need tuning and miss whatever they do not model. Learned particle dynamics fits data, but its errors compound over
+long rollouts. Physics-Guided Residual Dynamics (PGRD) \cite{pgrd} combines the two: a spring-mass solver gives a
+first guess for every particle and a network corrects it.
+
+All of these are \emph{particle} methods. They predict where the cloth is, and they are rendered by letting Gaussians
+fitted at the first frame ride on the particles with fixed colours. So the picture cannot change with the light: the
+cloth casts no shadow, its shading does not change as it turns, and the robot is not predicted at all.
+
+A learned 3D world model is the opposite kind of model. It predicts a latent of the whole scene and decodes it into 3D
+Gaussians \cite{gaussiansplatting} that can be rendered from any camera, so the arms, the cloth and the shading come
+out together. But nothing ties its cloth to physics.
+
+This project puts the physics-guided particle model inside a 3D world model. A PGRD-style particle model runs beside
+the world model on the same robot actions and its cloth is painted into the world model's voxel grid as a hint. The
+world model still predicts the entire scene, a shadow head draws the shadows across the whole table, and a kinematic
+model of the arms is posed from the prediction. We compare the result with PGRD and with learned particle dynamics on
+simulated two-arm cloth folding. Section~\ref{sec:contrib} lists what is new.
+
+\section{Task and Data}
+
+Two YAM robot arms fold a 0.30 m square cloth on a table in MuJoCo \cite{mujoco}. The cloth is a $25\times25$ flex
+mesh with self-collision. One light casts shadows, and four fixed cameras record every frame at $640\times480$.
+
+The data is 200 episodes of 200 frames at 10 Hz (20 s each): 180 for training and 20 held out. Each episode chains
+several scripted moves at different speeds (folds with one or both arms, lifts, carries and drags). The action has 14
+numbers: for each arm, the commanded gripper position and an open/closed flag. MuJoCo is the ground truth for every
+comparison.
+
+\section{Method}
+
+\subsection{3D world model}
+
+We build on the 3D World Simulator \cite{threedws}. A sparse 3D autoencoder encodes the four camera views of a frame
+into an 8-channel latent on a $64\times64\times40$ voxel grid that covers a 0.59 m workspace box, and decodes a latent
+into 3D Gaussians. A 3D U-Net predicts the next latent from the previous four latents and the action.
+
+\subsection{Physics prior}
+
+The PGRD model of Section~\ref{sec:pgrd} is rolled out open loop from the first frame of each episode, driven only by
+the actions.
+
+\subsection{Painting the prior into the voxel grid}
+
+At every frame the prior's particle sheet is upsampled and splatted into the world model's grid as 14 extra channels
+(Table~\ref{tab:channels}). The gripper channels come from the commanded action alone, passed through the solver's lag
+filter.
+
+\begin{table}[t]
+  \caption{Hint channels painted into the world model's voxel grid.}
+  \label{tab:channels}
+  \begin{tabular}{lcl}
+    \toprule
+    Channels & Count & Meaning \\
+    \midrule
+    Occupancy & 1 & amount of cloth in the cell \\
+    Velocity & 3 & its motion \\
+    Material coords. & 6 & which part of the cloth \\
+    Gripper & 4 & each gripper, and if closed \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Hybrid dynamics}
+
+The U-Net gains two convolutions that read these channels, one into its first block and one onto the latent. Both are
+initialised to zero, so training starts from exactly the world model without a prior and learns how far to trust the
+hint. The hint is supplied for every frame slot, including the one being predicted. The output is unchanged: the full
+scene latent, decoded to Gaussians.
+
+The hint is not a residual target. Unlike PGRD, where the network's output is added to the solver's, the world model
+is free to disagree with the prior, and it has to, because the prior has no self-contact and no robot.
+
+The model starts from the trained world model and is fine-tuned for 20 epochs on 8-step rollouts of its own
+predictions, about 80 minutes on one GPU.
+
+\subsection{Shadow head}
+
+The voxel grid stops at the workspace box, so the scene's shadows are cut off at its edge
+(Figure~\ref{fig:shadow}, second panel). The shadow head stacks the latent's 40 height slices into channels, pads the
+result to twice the box's side (1.18 m), and runs a small 2D U-Net (3.9 M parameters) to a $256\times256$ map $s$ of
+how much light each table cell loses. The table is then drawn as
+\begin{equation}
+  T = (1-s)\,T_{\mathrm{lit}} + s\,T_{\mathrm{dark}},
+\end{equation}
+where $T_{\mathrm{lit}}$ and $T_{\mathrm{dark}}$ are images of the empty table with the light on and off.
+
+Training targets come from the simulator state: points on the robot meshes and on the cloth are projected from the
+light onto the table plane. The head is trained on the latents of real frames with a binary cross-entropy loss. At
+test time it reads the latents that the dynamics model predicts.
+
+\subsection{Kinematic arm model}
+
+The arm bases also lie outside the workspace box. To draw the whole robot we use a kinematic Gaussian model of the
+arms: 211k Gaussians attached to the 26 links, fitted once to simulator renders. A joint head reads the joint angles
+from the predicted latent (0.44$^\circ$ mean joint error on held-out true latents) and the model is posed with forward
+kinematics. The robot is therefore posed from what the world model predicts, not from the commanded action.
+
+Our final picture is therefore composed of the world model's cloth, the kinematic arm model and the table shaded by
+the shadow head (Figures~\ref{fig:teaser}--\ref{fig:shadow}).
+
+\section{Technical Contributions}
+\label{sec:contrib}
+
+\begin{itemize}
+  \item \textbf{A physics-guided 3D world model.} The physics prior enters a whole-scene latent world model as input
+  channels on its voxel grid, through layers that start at zero. It is a hint and not a residual target, so the model
+  can depart from the prior where the prior is wrong.
+  \item \textbf{A gripper hint.} The commanded gripper positions are painted into the same grid, which tells the world
+  model where the arms are going without posing anything from the action directly.
+  \item \textbf{A shadow head.} A small network reads the predicted scene latent and outputs the table's shadow map
+  over an area larger than the world model's workspace, so the shadows of the cloth and of the arms are drawn across
+  the whole table.
+  \item \textbf{A like-for-like comparison} with a PGRD reimplementation and with learned particle dynamics: the same
+  data and rollouts, and scores measured identically on whole camera frames.
+\end{itemize}
+The principle of conditioning a learned model on a physics prior is PGRD's. What we add is applying it to a
+whole-scene latent world model, together with the shadow head. We have not done a full literature search on this
+combination.
+
+\section{Baselines}
+
+\subsection{PGRD}
+\label{sec:pgrd}
+
+We reimplemented PGRD \cite{pgrd} for this task. The solver is a $25\times25$ particle sheet with stretch, shear and
+bend constraints solved with XPBD \cite{xpbd}, gravity, and a table with friction; it has no self-contact. A gripper
+that closes near the cloth pins the nearest particle to its commanded position. Six parameters (shear and bend
+compliance, damping, friction, gripper lag and attach radius) are fitted to the training episodes.
+
+On top of the solver, a convolutional network over the cloth's vertex grid (eight residual blocks, 96 channels) adds a
+velocity correction to every free particle at each step. It sees the current state, the previous state, the solver's
+prediction and the grippers. The correction is bounded to 0.3 m/s, and the network's last layer starts at zero, so
+training starts at the solver. It is trained on the true vertex tracks with rollouts that feed back its own
+predictions.
+
+This is our implementation, not the authors' code. It trains on perfect simulated particle tracks rather than tracked
+points from real video, and its validation error was still fluctuating when training stopped.
+
+\subsection{Learned particle dynamics}
+
+The same network with the solver's constraints removed: each step is plain inertia plus the network's predicted
+velocity change. Nothing holds the sheet together except what the network has learned. The rule for which particle a
+closed gripper holds is kept from the solver. This baseline shows what the physics contributes.
+
+\subsection{How particle methods are rendered}
+
+Following PGRD, the cloth Gaussians of the first frame ride on the particles with fixed colours, each tied to the local
+frame of the nearest point of the sheet. A particle model of the cloth does not predict the robot, so the true robot
+inside the workspace is supplied at every frame, drawn over an image of the empty table.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{sequence_06s}\\[2pt]
+  \includegraphics[width=\textwidth]{sequence_12s}
+  \caption{The rollout of Figure~\ref{fig:teaser} at 5.6 s (top) and 11.6 s (bottom). Learned particle dynamics has
+  already begun to scatter by 11.6 s. The PGRD rendering degrades where the cloth folds over itself, because its
+  Gaussians keep the colours of the first frame.}
+  \label{fig:sequence}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{shadow}
+  \caption{The overhead camera at 11.6 s of the same rollout. Without the shadow head, shadows end at the edge of the
+  world model's workspace box (second panel). The shadow head draws them across the whole table (third panel), and the
+  kinematic arm model adds the parts of the robot outside the box (fourth panel).}
+  \label{fig:shadow}
+\end{figure*}
+
+\section{Experimental Results}
+\label{sec:results}
+
+\subsection{Protocol}
+
+Each model sees the start of a held-out episode (the first frame's cloth for the particle models, the first four
+frames for ours) and then only the actions for 196 steps (19.6 s). We score the held-out fold of
+Figure~\ref{fig:teaser} on every fourth frame, from all four cameras, on whole $640\times480$ frames. Every method is
+scored on its finished picture, exactly as it appears in the figures:
+\begin{itemize}
+  \item \textbf{PSNR} and \textbf{LPIPS} \cite{lpips} of the picture against the simulator's image.
+  \item \textbf{Cloth IoU}: the overlap of the rendered cloth's outline with the simulator's cloth mask.
+\end{itemize}
+We do not report distances in millimetres between predicted and true cloth. They are measured from different things
+for a world model (decoded Gaussians) and for a particle model (the particle sheet), so they are not comparable
+between the two.
+
+\subsection{Comparison}
+
+\begin{table*}[t]
+  \caption{A 19.6 s open-loop rollout of a held-out fold, scored on whole frames from four cameras. PSNR in dB (higher
+  is better), LPIPS (lower is better), cloth IoU (higher is better).}
+  \label{tab:main}
+  \begin{tabular}{lccccccccc}
+    \toprule
+    & \multicolumn{3}{c}{Whole rollout} & \multicolumn{3}{c}{Second half (10--20 s)} & \multicolumn{3}{c}{Final frame} \\
+    \cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+    Method & PSNR & LPIPS & IoU & PSNR & LPIPS & IoU & PSNR & LPIPS & IoU \\
+    \midrule
+    PGRD (our reimplementation) & 17.7 & 0.210 & \textbf{0.869} & 17.4 & 0.222 & \textbf{0.865} & 17.6 & 0.218 & 0.809 \\
+    Learned particle dynamics & 17.3 & 0.270 & 0.757 & 17.1 & 0.304 & 0.702 & 17.1 & 0.326 & 0.629 \\
+    Ours & \textbf{24.6} & \textbf{0.102} & 0.845 & \textbf{23.5} & \textbf{0.110} & 0.840 & \textbf{22.5} & \textbf{0.113} & \textbf{0.825} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+Table~\ref{tab:main} and Figures~\ref{fig:teaser} and~\ref{fig:sequence} give the comparison.
+
+\paragraph{Image quality.} Our method is about 7 dB better in PSNR than both particle methods and has half the LPIPS
+of PGRD. Most of this comes from what the particle methods cannot produce: they do not predict the robot, so its parts
+outside the workspace are missing, and they draw the table as a fixed image, so there are no shadows. Our method
+predicts all of it from the actions.
+
+\paragraph{Cloth.} On the cloth's outline, PGRD and our method are close. PGRD is slightly ahead over the whole
+rollout (0.869 against 0.845) and ours is slightly ahead at the final frame (0.825 against 0.809). Learned particle
+dynamics is clearly behind and gets worse with time: without a solver the particles drift apart, the rendered cloth
+dissolves into a scatter (Figure~\ref{fig:teaser}), and its IoU falls to 0.63 by the end.
+
+\paragraph{Over time.} All three methods lose accuracy in the second half of the rollout. Ours loses 1.1 dB of PSNR
+between the whole rollout and its second half, and PGRD 0.3 dB, from a much lower level.
+
+\subsection{Shadows}
+
+\begin{table}[t]
+  \caption{The shadow head on four held-out episodes: overlap of the predicted shadow map with the true one, and PSNR
+  of the table outside the workspace box without and with the head.}
+  \label{tab:shadow}
+  \begin{tabular}{lcc}
+    \toprule
+    Latents given to the head & Shadow IoU & Table PSNR (dB) \\
+    \midrule
+    True frames & 0.99 & 26.3 / 33.4 \\
+    Our rollout & 0.935 & 25.8 / 31.6 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:shadow} scores the shadow head against shadow maps computed from the simulator state. From the latents
+of true frames the head is nearly exact, so the latent holds enough to infer the shadows of arm parts that lie outside
+the workspace box. On our rollouts the shadows follow the world model's own prediction of the scene. Drawing them
+raises the PSNR of the table outside the box from 25.8 to 31.6 dB (Figure~\ref{fig:shadow}).
+
+\section{Conclusion}
+
+Putting a physics-guided particle model inside a 3D world model gives a simulator that keeps the cloth coherent over a
+20-second rollout and also renders the scene: the robot, the cloth and the shadows. Against PGRD it trades a small
+loss on the cloth's outline for a large gain in the picture. Against learned particle dynamics it is better on every
+measure.
+
+The evidence is limited. The comparison table is one held-out episode and one training run per method, on one
+simulated task; on the 13 other held-out episodes we scored, PGRD's cloth IoU over the whole
+rollout was also ahead of ours, by 0.00 to 0.08. The
+PGRD baseline is our reimplementation, trained on perfect simulated particle tracks. Our cloth is visibly more crumpled
+than the simulator's at the end of the rollout (Figure~\ref{fig:teaser}). The solver runs open loop and never sees the
+world model's prediction, so the two can drift apart. The shadow head's training targets use the simulator's known
+light and geometry, which on real data would have to be estimated from images.
+
+The natural next step is to close the loop: read the cloth back out of each predicted latent and correct the solver
+with it. Beyond that, the comparison needs more episodes, several seeds and more tasks.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
